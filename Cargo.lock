@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "biubin"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-graphql",
  "async-graphql-axum",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "biubin-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
