@@ -88,7 +88,9 @@ impl EventStore {
             }
             event
         };
-        let _ = self.updates.send(event.clone());
+        if self.updates.receiver_count() > 0 {
+            let _ = self.updates.send(event.clone());
+        }
         event
     }
 

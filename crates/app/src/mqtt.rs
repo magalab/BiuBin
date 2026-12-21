@@ -1,10 +1,10 @@
-use biubin_core::{Config, EventStore};
+use biubin_core::{Config, EventStore, TlsMode};
 use rumqttd::{
     Broker, Config as BrokerConfig, ConnectionSettings, Meter, Notification, RouterConfig,
     ServerSettings,
 };
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
 use std::net::{
     SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream, ToSocketAddrs,
@@ -28,33 +28,81 @@ pub(crate) fn normalize_ephemeral_ports(config: &mut Config) -> Result<(), Strin
         return Ok(());
     }
     let bind_host = config.bind_host.clone();
-    allocate_port(&bind_host, &mut config.ports.mqtt_tcp)?;
-    allocate_port(&bind_host, &mut config.ports.mqtt_auth_tcp)?;
-    allocate_port(&bind_host, &mut config.ports.mqtt_v5)?;
-    allocate_port(&bind_host, &mut config.ports.mqtt_ws)?;
+    let mut reserved = HashSet::new();
+    let mut held_listeners = Vec::new();
+    allocate_port(
+        &bind_host,
+        &mut config.ports.mqtt_tcp,
+        &mut reserved,
+        &mut held_listeners,
+    )?;
+    allocate_port(
+        &bind_host,
+        &mut config.ports.mqtt_auth_tcp,
+        &mut reserved,
+        &mut held_listeners,
+    )?;
+    allocate_port(
+        &bind_host,
+        &mut config.ports.mqtt_v5,
+        &mut reserved,
+        &mut held_listeners,
+    )?;
+    allocate_port(
+        &bind_host,
+        &mut config.ports.mqtt_ws,
+        &mut reserved,
+        &mut held_listeners,
+    )?;
     if config.mqtt_tls_enabled {
-        allocate_port(&bind_host, &mut config.ports.mqtt_tls)?;
-        allocate_port("127.0.0.1", &mut config.ports.mqtt_tls_backend)?;
+        allocate_port(
+            &bind_host,
+            &mut config.ports.mqtt_tls,
+            &mut reserved,
+            &mut held_listeners,
+        )?;
+        allocate_port(
+            "127.0.0.1",
+            &mut config.ports.mqtt_tls_backend,
+            &mut reserved,
+            &mut held_listeners,
+        )?;
     }
+    drop(held_listeners);
     Ok(())
 }
 
-fn allocate_port(host: &str, port: &mut u16) -> Result<(), String> {
+fn allocate_port(
+    host: &str,
+    port: &mut u16,
+    reserved: &mut HashSet<u16>,
+    held_listeners: &mut Vec<StdTcpListener>,
+) -> Result<(), String> {
     if *port != 0 {
+        reserved.insert(*port);
         return Ok(());
     }
-    let listener = StdTcpListener::bind(socket_addr(host, 0)?)
-        .map_err(|error| format!("allocate MQTT port on {host}: {error}"))?;
-    *port = listener
-        .local_addr()
-        .map_err(|error| format!("read allocated MQTT port: {error}"))?
-        .port();
-    Ok(())
+    for _ in 0..16 {
+        let listener = StdTcpListener::bind(socket_addr(host, 0)?)
+            .map_err(|error| format!("allocate MQTT port on {host}: {error}"))?;
+        let allocated = listener
+            .local_addr()
+            .map_err(|error| format!("read allocated MQTT port: {error}"))?
+            .port();
+        if reserved.insert(allocated) {
+            *port = allocated;
+            held_listeners.push(listener);
+            return Ok(());
+        }
+    }
+    Err(format!("unable to allocate unique MQTT port on {host}"))
 }
 
 /// Starts the embedded MQTT broker. TLS is terminated by an in-process proxy
 /// so normal TLS and mTLS can share the same public port without a sidecar.
-pub fn spawn(config: &Config, events: &EventStore) -> Result<(), String> {
+///
+/// Must be called from within a Tokio runtime context.
+pub(crate) fn spawn(config: &Config, events: &EventStore) -> Result<(), String> {
     let (broker_config, tls_proxy) = build_config(config)?;
     let tls_acceptor = tls_proxy
         .as_ref()
@@ -109,51 +157,36 @@ pub fn spawn(config: &Config, events: &EventStore) -> Result<(), String> {
         .map_err(|error| format!("spawn MQTT event collector: {error}"))?;
 
     let events_for_meters = events.clone();
-    std::thread::Builder::new()
-        .name("biubin-mqtt-meters".to_owned())
-        .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    tracing::error!(%error, "build MQTT meter runtime");
-                    return;
-                }
-            };
-            runtime.block_on(async move {
-                while let Ok(meters) = meters.next().await {
-                    for meter in meters {
-                        match meter {
-                            Meter::Router(_, meter) => {
-                                events_for_meters.push(
-                                    "mqtt",
-                                    "connection_summary",
-                                    format!(
-                                        "connections={} subscriptions={} publishes={}",
-                                        meter.total_connections,
-                                        meter.total_subscriptions,
-                                        meter.total_publishes
-                                    ),
-                                );
-                            }
-                            Meter::Subscription(filter, meter) => {
-                                events_for_meters.push(
-                                    "mqtt",
-                                    "subscription_summary",
-                                    format!("filter={filter} messages={}", meter.count),
-                                );
-                            }
-                        }
+    tokio::spawn(async move {
+        while let Ok(meters) = meters.next().await {
+            for meter in meters {
+                match meter {
+                    Meter::Router(_, meter) => {
+                        events_for_meters.push(
+                            "mqtt",
+                            "connection_summary",
+                            format!(
+                                "connections={} subscriptions={} publishes={}",
+                                meter.total_connections,
+                                meter.total_subscriptions,
+                                meter.total_publishes
+                            ),
+                        );
+                    }
+                    Meter::Subscription(filter, meter) => {
+                        events_for_meters.push(
+                            "mqtt",
+                            "subscription_summary",
+                            format!("filter={filter} messages={}", meter.count),
+                        );
                     }
                 }
-            });
-        })
-        .map_err(|error| format!("spawn MQTT meter collector: {error}"))?;
+            }
+        }
+    });
 
     if let (Some(proxy), Some(acceptor)) = (tls_proxy, tls_acceptor) {
-        spawn_tls_proxy(proxy.listener, proxy.backend_addr, acceptor, events.clone())?;
+        spawn_tls_proxy(proxy.listener, proxy.backend_addr, acceptor, events.clone());
     }
 
     for port in [
@@ -186,7 +219,7 @@ struct TlsProxyConfig {
     cert_path: String,
     key_path: String,
     client_ca_path: String,
-    mode: String,
+    mode: TlsMode,
 }
 
 struct TlsProxy {
@@ -250,7 +283,8 @@ fn build_config(config: &Config) -> Result<(BrokerConfig, Option<TlsProxy>), Str
                 return Err(format!("MQTT TLS file does not exist: {path}"));
             }
         }
-        if config.mqtt_tls_mode == "mtls" && !Path::new(&config.tls_client_ca_path).exists() {
+        if config.mqtt_tls_mode == TlsMode::Mtls && !Path::new(&config.tls_client_ca_path).exists()
+        {
             return Err(format!(
                 "MQTT mTLS client CA file does not exist: {}",
                 config.tls_client_ca_path
@@ -283,7 +317,7 @@ fn build_config(config: &Config) -> Result<(BrokerConfig, Option<TlsProxy>), Str
                 cert_path: config.tls_cert_path.clone(),
                 key_path: config.tls_key_path.clone(),
                 client_ca_path: config.tls_client_ca_path.clone(),
-                mode: config.mqtt_tls_mode.clone(),
+                mode: config.mqtt_tls_mode,
             },
         })
     } else {
@@ -391,29 +425,12 @@ fn spawn_tls_proxy(
     backend_addr: SocketAddr,
     acceptor: TlsAcceptor,
     events: EventStore,
-) -> Result<(), String> {
-    std::thread::Builder::new()
-        .name("biubin-mqtt-tls".to_owned())
-        .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_io()
-                .enable_time()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    tracing::error!(%error, "build MQTT TLS runtime");
-                    return;
-                }
-            };
-            runtime.block_on(async move {
-                if let Err(error) = run_tls_proxy(listener, backend_addr, acceptor, events).await {
-                    tracing::error!(%error, "MQTT TLS proxy stopped");
-                }
-            });
-        })
-        .map_err(|error| format!("spawn MQTT TLS proxy: {error}"))?;
-    Ok(())
+) {
+    tokio::spawn(async move {
+        if let Err(error) = run_tls_proxy(listener, backend_addr, acceptor, events).await {
+            tracing::error!(%error, "MQTT TLS proxy stopped");
+        }
+    });
 }
 
 async fn run_tls_proxy(
@@ -466,7 +483,7 @@ fn build_tls_config(config: &TlsProxyConfig) -> Result<Arc<ServerConfig>, String
     let certificates = load_certificates(&config.cert_path)?;
     let key = load_private_key(&config.key_path)?;
     let builder = ServerConfig::builder();
-    let server = if config.mode == "mtls" {
+    let server = if config.mode == TlsMode::Mtls {
         let roots = load_root_store(&config.client_ca_path)?;
         let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
             .build()

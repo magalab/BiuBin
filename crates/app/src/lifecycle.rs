@@ -2,6 +2,7 @@ use crate::addresses::{BoundAddresses, MqttAddresses, host_port};
 use crate::{graphql, grpc, http, mqtt, state::AppState, tcp, thrift, udp};
 use biubin_core::{Config, EventStore, Readiness};
 use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,7 +17,12 @@ type ListenerTaskResult = (
 );
 
 pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    tracing_subscriber::fmt().with_env_filter("info").init();
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_ansi(std::io::stdout().is_terminal())
+        .init();
 
     let mut config = Config::from_env().map_err(|error| format!("configuration error: {error}"))?;
     mqtt::normalize_ephemeral_ports(&mut config)

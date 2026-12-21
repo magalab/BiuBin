@@ -39,6 +39,35 @@ impl Default for Ports {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TlsMode {
+    #[default]
+    Tls,
+    Mtls,
+}
+
+impl Display for TlsMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tls => f.write_str("tls"),
+            Self::Mtls => f.write_str("mtls"),
+        }
+    }
+}
+
+impl FromStr for TlsMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "tls" => Ok(Self::Tls),
+            "mtls" => Ok(Self::Mtls),
+            _ => Err("must be either tls or mtls".to_owned()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     pub bind_host: String,
@@ -46,11 +75,11 @@ pub struct Config {
     pub ports: Ports,
     pub mqtt_enabled: bool,
     pub mqtt_tls_enabled: bool,
-    pub mqtt_tls_mode: String,
+    pub mqtt_tls_mode: TlsMode,
     pub mqtt_username: String,
     pub mqtt_password: String,
     pub grpc_tls_enabled: bool,
-    pub grpc_tls_mode: String,
+    pub grpc_tls_mode: TlsMode,
     pub graphql_introspection_enabled: bool,
     pub tls_cert_path: String,
     pub tls_key_path: String,
@@ -76,11 +105,11 @@ impl Default for Config {
             ports: Ports::default(),
             mqtt_enabled: false,
             mqtt_tls_enabled: false,
-            mqtt_tls_mode: "tls".to_owned(),
+            mqtt_tls_mode: TlsMode::Tls,
             mqtt_username: "biubin".to_owned(),
             mqtt_password: "biubin-dev".to_owned(),
             grpc_tls_enabled: false,
-            grpc_tls_mode: "tls".to_owned(),
+            grpc_tls_mode: TlsMode::Tls,
             graphql_introspection_enabled: true,
             tls_cert_path: "certs/dev/server.pem".to_owned(),
             tls_key_path: "certs/dev/server-key.pem".to_owned(),
@@ -108,12 +137,12 @@ impl Config {
         config.mqtt_enabled = parse_bool_env("BIUBIN_MQTT_ENABLED", config.mqtt_enabled)?;
         config.mqtt_tls_enabled =
             parse_bool_env("BIUBIN_MQTT_TLS_ENABLED", config.mqtt_tls_enabled)?;
-        config.mqtt_tls_mode = env_or("BIUBIN_MQTT_TLS_MODE", config.mqtt_tls_mode);
+        config.mqtt_tls_mode = parse_env("BIUBIN_MQTT_TLS_MODE", config.mqtt_tls_mode)?;
         config.mqtt_username = env_or("BIUBIN_MQTT_USERNAME", config.mqtt_username);
         config.mqtt_password = env_or("BIUBIN_MQTT_PASSWORD", config.mqtt_password);
         config.grpc_tls_enabled =
             parse_bool_env("BIUBIN_GRPC_TLS_ENABLED", config.grpc_tls_enabled)?;
-        config.grpc_tls_mode = env_or("BIUBIN_GRPC_TLS_MODE", config.grpc_tls_mode);
+        config.grpc_tls_mode = parse_env("BIUBIN_GRPC_TLS_MODE", config.grpc_tls_mode)?;
         config.graphql_introspection_enabled = parse_bool_env(
             "BIUBIN_GRAPHQL_INTROSPECTION_ENABLED",
             config.graphql_introspection_enabled,
@@ -162,12 +191,6 @@ impl Config {
     pub fn validate(&self) -> Result<(), String> {
         if self.bind_host.trim().is_empty() || self.advertise_host.trim().is_empty() {
             return Err("bind_host and advertise_host must not be empty".to_owned());
-        }
-        if !matches!(self.grpc_tls_mode.as_str(), "tls" | "mtls") {
-            return Err("grpc_tls_mode must be either tls or mtls".to_owned());
-        }
-        if !matches!(self.mqtt_tls_mode.as_str(), "tls" | "mtls") {
-            return Err("mqtt_tls_mode must be either tls or mtls".to_owned());
         }
         if self.mqtt_tls_enabled && !self.mqtt_enabled {
             return Err("mqtt_tls_enabled requires mqtt_enabled=true".to_owned());
@@ -232,6 +255,7 @@ where
     T::Err: Display,
 {
     match env::var(name) {
+        Ok(value) if value.is_empty() => Ok(default),
         Ok(value) => value
             .parse()
             .map_err(|error| format!("{name}={value:?} is invalid: {error}")),
@@ -251,5 +275,23 @@ mod tests {
         };
         let error = config.validate().unwrap_err();
         assert!(error.contains("mqtt_enabled=true"));
+    }
+
+    #[test]
+    fn tls_mode_parses_and_serializes_lowercase() {
+        assert_eq!("tls".parse::<TlsMode>().unwrap(), TlsMode::Tls);
+        assert_eq!("MTLS".parse::<TlsMode>().unwrap(), TlsMode::Mtls);
+        assert!("invalid".parse::<TlsMode>().is_err());
+        assert_eq!(serde_json::to_string(&TlsMode::Tls).unwrap(), "\"tls\"");
+        assert_eq!(serde_json::to_string(&TlsMode::Mtls).unwrap(), "\"mtls\"");
+    }
+
+    #[test]
+    fn parse_env_falls_back_to_default_on_empty_value() {
+        let name = "BIUBIN_TEST_EMPTY_TLS_MODE";
+        unsafe { env::set_var(name, "") };
+        let parsed = parse_env(name, TlsMode::Tls).unwrap();
+        unsafe { env::remove_var(name) };
+        assert_eq!(parsed, TlsMode::Tls);
     }
 }

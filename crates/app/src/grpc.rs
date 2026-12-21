@@ -1,6 +1,6 @@
 use crate::generated::{GRPC_DESCRIPTOR_SET, proto};
 use crate::state::AppState;
-use biubin_core::{Config, EventStore};
+use biubin_core::{Config, EventStore, TlsMode};
 use futures_util::Stream;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -27,7 +27,7 @@ pub(crate) fn validate_grpc_tls_config(
         ))
     })?;
     let mut tls = ServerTlsConfig::new().identity(Identity::from_pem(cert, key));
-    if config.grpc_tls_mode == "mtls" {
+    if config.grpc_tls_mode == TlsMode::Mtls {
         let client_ca = std::fs::read(&config.tls_client_ca_path).map_err(|error| {
             std::io::Error::other(format!(
                 "read gRPC mTLS client CA {}: {error}",
@@ -79,7 +79,7 @@ where
     let key = std::fs::read(&state.config.tls_key_path)?;
     let identity = Identity::from_pem(cert, key);
     let mut tls = ServerTlsConfig::new().identity(identity);
-    if state.config.grpc_tls_mode == "mtls" {
+    if state.config.grpc_tls_mode == TlsMode::Mtls {
         let client_ca = std::fs::read(&state.config.tls_client_ca_path)?;
         tls = tls.client_ca_root(GrpcCertificate::from_pem(client_ca));
     }
