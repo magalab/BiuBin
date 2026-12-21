@@ -30,6 +30,7 @@ test('calls an HTTP fixture from the homepage', async ({ page }) => {
 
 test('round-trips a WebSocket frame', async ({ page }) => {
   await page.goto('/');
+  await page.getByRole('tab', { name: /WebSocket/i }).click();
 
   const panel = page.locator('article').filter({
     has: page.getByRole('heading', { name: 'Frame echo' }),
@@ -44,6 +45,7 @@ test('round-trips a WebSocket frame', async ({ page }) => {
 
 test('receives Server-Sent Events', async ({ page }) => {
   await page.goto('/');
+  await page.getByRole('tab', { name: /SSE/i }).click();
 
   const panel = page.locator('article').filter({
     has: page.getByRole('heading', { name: 'Watch a ticker' }),
@@ -55,6 +57,7 @@ test('receives Server-Sent Events', async ({ page }) => {
 
 test('publishes and receives MQTT over WebSocket', async ({ page }) => {
   await page.goto('/');
+  await page.getByRole('tab', { name: /MQTT/i }).click();
 
   const panel = page.locator('article').filter({
     has: page.getByRole('heading', { name: 'Publish / subscribe' }),
